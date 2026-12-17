@@ -1,0 +1,1869 @@
+---
+title: "HIV stigma latent class analysis (organised)"
+author: "Vicent Ssentumbwe"
+date: "2025-09-04"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Packages and data
+
+```{r packages}
+pacman::p_load(haven, tidyverse, table1, multilevLCA, nnet, broom, scales, sandwich, lmtest)
+```
+
+```{r read-data}
+data1 <- read_dta("/Users/s.vicnet/Library/CloudStorage/Box-Box/Phd_25/PhD/Rotation2/Data/Analytical_dataset_S+ADH_stigmaitems.dta")
+
+data3R <- subset(data1, select = c(child_id, clinic_id, gender1, viral_loads, orphanhood_status1,
+  age1, community_satisfaction1, HH_size1, HIV_knowledge1, CDI1, Total_assets1, Fam_cohesion,
+  Basic_SS, HIV_status_length1, HIV_disclosure1, Feel_uncomfortable, person_of_worth,
+  Embarrassed_having_HIV, Guilty_having_HIV, People_reject_friendship, Think_less_of_myself,
+  HIV_affects_friendship, Affects_if_people_like_u, Affects_outting))
+
+colSums(is.na(data3R))                  # missing values per variable
+df_clean <- na.omit(data3R)             # complete cases
+dim(df_clean)                           # expected N = 669
+```
+
+# Variable preparation
+
+```{r items}
+likert_vars <- c("Feel_uncomfortable", "person_of_worth", "Embarrassed_having_HIV",
+                 "Guilty_having_HIV", "People_reject_friendship", "Think_less_of_myself",
+                 "HIV_affects_friendship", "Affects_if_people_like_u", "Affects_outting")
+
+# Items 1-4 -> integers 0-3 (multiLCA needs consecutive integers starting at 0).
+# person_of_worth is already reverse-coded in the dataset (higher = lower self-worth).
+stopifnot(all(unlist(df_clean[likert_vars]) %in% 1:4))
+df_clean[likert_vars] <- lapply(df_clean[likert_vars], function(x) as.integer(as.numeric(x) - 1))
+
+item_labels <- c(
+  Feel_uncomfortable       = "Feel Uncomfortable about HIV Status",
+  person_of_worth          = "Feel Like a Person of Worth (reverse-coded)",
+  Embarrassed_having_HIV   = "Feel Embarrassed about having HIV",
+  Guilty_having_HIV        = "Feel Guilty about having HIV",
+  People_reject_friendship = "Worry People Will Reject My Friendship",
+  Think_less_of_myself     = "Think Less of Myself",
+  HIV_affects_friendship   = "HIV Affects My Friendships",
+  Affects_if_people_like_u = "HIV Affects Whether People Like You",
+  Affects_outting          = "HIV Affects Social Outings")
+resp_labels <- c("Never", "Sometimes", "Often", "Always")
+```
+
+```{r covariates}
+df_clean$gender1 <- recode_factor(as.factor(df_clean$gender1), "1" = "Male", "2" = "Female")
+df_clean$orphanhood_status1 <- recode_factor(as.factor(df_clean$orphanhood_status1),
+  "0" = "Double-orphan", "1" = "Single-orphan", "2" = "Non-orphan")
+df_clean$viral_loads <- recode_factor(as.factor(df_clean$viral_loads),
+  "1" = "Detectable", "0" = "Undetectable")
+df_clean$clinic_id <- as.character(df_clean$clinic_id)
+```
+
+# Descriptives (Table 1 and Figure 2)
+
+```{r table1}
+label(df_clean$age1) <- "Age (years)"
+label(df_clean$gender1) <- "Gender"
+label(df_clean$orphanhood_status1) <- "Orphanhood status"
+label(df_clean$CDI1) <- "Depression score"
+label(df_clean$Total_assets1) <- "Total family assets"
+label(df_clean$community_satisfaction1) <- "Community satisfaction"
+label(df_clean$Fam_cohesion) <- "Family cohesion"
+label(df_clean$HIV_status_length1) <- "Years living with HIV"
+
+table1(~ age1 + gender1 + orphanhood_status1 + CDI1 + Total_assets1 + community_satisfaction1 +
+         Fam_cohesion + viral_loads + HIV_status_length1,
+       data = df_clean, overall = "Total", rowlabelhead = "Variable")
+```
+
+```{r fig-items}
+df_prop <- df_clean %>%
+  select(all_of(likert_vars)) %>%
+  pivot_longer(everything(), names_to = "Item", values_to = "Response") %>%
+  mutate(Response = factor(Response, levels = 0:3, labels = resp_labels),
+         Item = factor(Item, levels = names(item_labels), labels = item_labels)) %>%
+  count(Item, Response) %>% group_by(Item) %>%
+  mutate(prop = n / sum(n), label = ifelse(prop >= 0.05, percent(prop, accuracy = 1), ""))
+
+ggplot(df_prop, aes(x = Item, y = prop, fill = Response)) +
+  geom_bar(stat = "identity", width = 0.8) +
+  geom_text(aes(label = label), position = position_stack(vjust = 0.5), size = 3) +
+  coord_flip() + scale_y_continuous(labels = percent_format()) +
+  labs(x = NULL, y = "Percentage of respondents") + guides(fill = guide_legend(title = NULL)) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "top", panel.grid.major.y = element_blank(),
+        plot.background = element_rect(color = "black", fill = NA, linewidth = 0.8))
+```
+
+# Standardise continuous covariates and set up models
+
+```{r zscore}
+numeric_cols <- c("age1", "community_satisfaction1", "HH_size1", "HIV_knowledge1", "CDI1",
+                  "Total_assets1", "Fam_cohesion", "Basic_SS", "HIV_status_length1", "HIV_disclosure1")
+
+raw_sd <- sapply(df_clean[numeric_cols], sd)     # [R3-13] kept to convert per-SD ORs to per-unit ORs
+
+scaler <- function(x) as.numeric(scale(x, center = TRUE, scale = TRUE))
+df_clean <- df_clean |> dplyr::mutate(dplyr::across(dplyr::all_of(numeric_cols), scaler))
+df_clean2 <- as.data.frame(df_clean)
+df_clean2$row_fit <- seq_len(nrow(df_clean2))
+
+covariates <- c("age1", "gender1", "Total_assets1", "orphanhood_status1", "community_satisfaction1",
+                "Fam_cohesion", "CDI1", "HIV_status_length1", "viral_loads")
+Ys <- likert_vars
+```
+
+# Number of classes
+
+```{r model-selection}
+# One-step call for 1-9 classes (output gives BIClow, AIC, ICL_BIClow)
+set.seed(123)
+modfit1 <- multilevLCA::multiLCA(data = df_clean2, Y = Ys, iT = 1:9, Z = covariates,
+  incomplete = TRUE, kmea = TRUE, reord = FALSE, dataout = TRUE, extout = TRUE,
+  fixedpars = 1, verbose = TRUE)
+modfit1
+
+# Per-solution entropy, classification error and class sizes (2-9 classes)
+set.seed(123)
+mods <- lapply(2:9, function(k) multilevLCA::multiLCA(data = df_clean2, Y = Ys, iT = k, Z = covariates,
+  incomplete = TRUE, kmea = TRUE, reord = FALSE, dataout = TRUE, extout = TRUE,
+  fixedpars = 1, verbose = FALSE))
+
+model_fit <- data.frame(
+  Classes = 2:9,
+  Entropy_R2 = sapply(mods, function(x) x$R2entr),
+  Classification_Error = sapply(mods, function(x) x$AvgClassErrProb),
+  Class_sizes = sapply(mods, function(x)
+    paste(sort(as.integer(table(max.col(x$mU, ties.method = "first"))), decreasing = TRUE), collapse = " / ")),
+  Min_class_pct = sapply(mods, function(x)
+    round(100 * min(table(max.col(x$mU, ties.method = "first"))) / nrow(df_clean2), 1)))
+```
+```{r}
+post_k <- function(x, k) as.matrix(x$mU[, paste0("C", 1:k)])    # posteriors only
+sizes  <- lapply(2:9, function(k)
+  table(factor(max.col(post_k(mods[[k - 1]], k), ties.method = "first"), levels = 1:k)))
+
+model_fit <- data.frame(
+  Classes = 2:9,
+  Entropy_R2 = sapply(mods, function(x) x$R2entr),
+  Classification_Error = sapply(mods, function(x) x$AvgClassErrProb),
+  Class_sizes = sapply(sizes, function(s) paste(sort(as.integer(s), decreasing = TRUE), collapse = " / ")),
+  Min_class_pct = sapply(sizes, function(s) round(100 * min(s) / nrow(df_clean2), 1)))
+model_fit
+```
+
+
+```{r table-fig-selection}
+ic <- tibble::tribble(
+  ~Classes, ~BIC,     ~AIC,     ~ICL_BIC,
+   1, 25176.74, 25055.08,      NA,
+   2, 14207.18, 13959.36, 14353.11,
+   3, 13700.73, 13326.75, 13891.13,
+   4, 13672.44, 13172.29, 13969.23,
+   5, 13641.91, 13015.61, 13941.59,
+   6, 13764.14, 13011.68, 14054.58,
+   7, 13755.42, 12876.79, 14086.09,
+   8, 13878.39, 12873.60, 14186.18,
+   9, 13993.26, 12862.31, 14327.04)
+
+enum_tab <- ic %>%
+  mutate(npar = (Classes - 1) + Classes * length(Ys) * 3,   # 4 categories per item
+         logLik = npar - AIC / 2) %>%                        # derived from AIC
+  left_join(model_fit, by = "Classes") %>%
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+enum_tab
+write.csv(enum_tab, "table_model_selection_1to9.csv", row.names = FALSE)
+
+p_ic <- ic %>% pivot_longer(c(BIC, AIC, ICL_BIC), names_to = "Criterion", values_to = "Value") %>%
+  mutate(Criterion = recode(Criterion, ICL_BIC = "ICL-BIC")) %>%
+  ggplot(aes(Classes, Value, color = Criterion)) +
+  geom_line(linewidth = 1) + geom_point(size = 2) +
+  scale_x_continuous(breaks = 1:9) +
+  labs(x = "Number of latent classes", y = "Information criterion value", color = NULL) +
+  theme_minimal(base_size = 14) +
+  theme(
+    legend.position = c(0.9, 0.9),
+    # Add graph borders
+    panel.border = element_rect(color = "grey90", fill = NA, size = 0.8),
+    panel.grid.major = element_line(color = "grey90"),
+    panel.grid.minor = element_line(color = "grey95")
+  )
+ggsave("ic_selection_plot_r.png", p_ic, width = 10, height = 6, dpi = 300)
+p_ic
+```
+
+```{r multilevel-test}
+# Clinic-level (higher-level) classes: 3 lower-level classes, 1-9 higher-level classes
+set.seed(123)
+modfit2 <- multilevLCA::multiLCA(data = df_clean2, Y = Ys, iT = 3, iM = 1:9, Z = covariates,
+  id_high = "clinic_id", incomplete = TRUE, kmea = TRUE, reord = FALSE, dataout = TRUE,
+  extout = TRUE, fixedpars = 1, verbose = TRUE, tol = 1e-6)
+modfit2
+```
+
+# Final 3-class model
+
+```{r final-model}
+set.seed(123)
+modfinal3 <- multilevLCA::multiLCA(data = df_clean2, Y = Ys, iT = 3, Z = covariates,
+  incomplete = TRUE, kmea = TRUE, reord = FALSE, dataout = TRUE, extout = TRUE,
+  fixedpars = 1, verbose = TRUE, tol = 1e-8)
+modfinal3
+names(modfinal3)                 # look here for the covariate (structural) coefficients [R3-5]
+round(modfinal3$mClassErrProb, 3)
+```
+```{r}
+names(modfinal3)
+```
+## Calculate average posterior probabilities directly from mPi
+```{r}
+# posterior probabilities only
+post <- modfinal3$mU[, c("C1", "C2", "C3")]   # names to be replaced by actual names
+
+# Modal class assignment
+assigned <- max.col(post, ties.method = "first")
+
+# Average posterior probabilities by assigned class
+avg_pp <- t(sapply(1:3, function(k) {
+  colMeans(post[assigned == k, , drop = FALSE])
+}))
+
+round(avg_pp, 3)
+```
+# Extract class sizes and average posterior probabilities
+```{r}
+library(multilevLCA)
+library(dplyr)
+
+set.seed(2026)
+
+models <- vector("list", 9)
+names(models) <- paste0("Model_", 1:9)
+
+# Fit models with 2 to 9 latent classes
+for (k in 2:9) {
+
+  cat("Fitting", k, "class model...\n")
+
+  models[[k]] <- multilevLCA::multiLCA(
+    data = df_clean2,
+    Y = Ys,
+    iT = k,
+    incomplete = TRUE,
+    kmea = TRUE,
+    extout = TRUE,
+    dataout = TRUE,
+    tol = 1e-08,
+    reord = FALSE,
+    verbose = FALSE
+  )
+}
+
+saveRDS(models, "LCA_models_2_to_9.rds")
+```
+```{r}
+class_quality <- bind_rows(
+  lapply(1:9, function(k) {
+    extract_class_quality(models[[k]], k)
+  })
+)
+
+print(class_quality, row.names = FALSE)
+```
+#Calculate the one-class model-fit statistics separately
+```{r}
+# One-class model log-likelihood and parameters
+
+N <- nrow(df_clean2)
+
+item_stats <- lapply(Ys, function(v) {
+
+  # Observed response frequencies
+  counts <- table(df_clean2[[v]], useNA = "no")
+
+  # Remove categories with zero observations
+  counts <- counts[counts > 0]
+
+  # Estimated response probabilities
+  probs <- counts / sum(counts)
+
+  # Item-specific log-likelihood
+  loglik <- sum(counts * log(probs))
+
+  # Number of free parameters
+  npar <- length(counts) - 1
+
+  c(LogLik = loglik, Parameters = npar)
+})
+
+item_stats <- do.call(rbind, item_stats)
+
+# Total log-likelihood
+LL <- sum(item_stats[, "LogLik"])
+
+# Total number of free parameters
+p <- sum(item_stats[, "Parameters"])
+
+# One-class model-fit statistics
+one_class_fit <- data.frame(
+  Number_of_classes = 1,
+  LogLik = LL,
+  Parameters = p,
+  AIC = -2 * LL + 2 * p,
+  BIC = -2 * LL + log(N) * p,
+  ICL_BIC = -2 * LL + log(N) * p,
+  Entropy = NA_real_,
+  Classification_Error = 0,
+  Class_sizes = as.character(N),
+  APP = "1.000"
+)
+
+print(one_class_fit)
+```
+# Generate the classification summary
+```{r}
+class_summary <- class_quality %>%
+  group_by(Number_of_classes) %>%
+  summarise(
+    Smallest_class_n = min(Modal_N),
+
+    Minimum_APP = min(APP),
+
+    Class_sizes = paste(
+      Modal_N, collapse = ", "
+    ),
+
+    Class_percentages = paste(
+      sprintf("%.1f%%", Modal_Percentage),
+      collapse = ", "
+    ),
+
+    APP = paste(
+      sprintf("%.3f", APP),
+      collapse = ", "
+    ),
+
+    .groups = "drop"
+  )
+
+print(class_summary, width = Inf)
+
+write.csv(
+  class_summary,
+  "LCA_classification_summary.csv",
+  row.names = FALSE
+)
+```
+
+
+
+# Assign most likely latent class (Cluster_Labels)
+```{r}
+post_probs2_3 <- as.data.frame(modfinal3$mU) 
+post_probs2_3$Cluster_Labels <- apply(post_probs2_3[, c("C1", "C2", "C3")], 1, which.max)
+head(post_probs2_3)
+```
+# Merge the cluster_labels to the original dataframe
+```{r}
+out2_3 <- cbind(df_clean2[, c("row_fit")], post_probs2_3)
+head(out2_3)
+```
+```{r}
+out2_3 <- out2_3 %>%
+  rename (row_fit = `df_clean2[, c("row_fit")]`)
+```
+
+# left join = keep ALL columns from df_fit2 and add ALL posterior columns
+```{r}
+merged_3 <- df_clean2 |>
+  left_join(out2_3, by = "row_fit", suffix = c("", ".post"))
+```
+
+# save csv file
+```{r}
+write.csv(merged_3, "/Users/s.vicnet/Library/CloudStorage/Box-Box/Phd_25/PhD/Rotation2/Data/nmerged_dataset_3_nov26.csv") # used by the radar-plot notebook
+```
+
+```{r}
+table(merged_3$Cluster_Labels)
+```
+
+# MULTIMODAL ANALYSIS
+```{r}
+#install.packages("nnet")
+library(nnet)
+#install.packages("broom")
+library(broom)
+```
+
+```{r}
+# Make C3 (Low stigma) the reference group
+merged_3$Cluster_Labels <- factor(merged_3$Cluster_Labels, levels = c(3,2,1))
+levels(merged_3$Cluster_Labels)     # C3 should be first
+```
+
+```{r}
+set.seed(123)
+model_mult_3 <- multinom(Cluster_Labels ~ community_satisfaction1 + orphanhood_status1 + gender1 + age1 + Total_assets1+ Fam_cohesion + viral_loads + CDI1 + HIV_status_length1,
+  data = merged_3
+)
+summary(model_mult_3)
+```
+
+```{r}
+# OR and CIs
+library(broom)
+tidy(model_mult_3, conf.int = TRUE, exponentiate = TRUE)
+```
+
+# MULTINOMIAL REGRESSION ACCOUNTING FOR CLASSIFICATION UNCERTAINITY AND CLUSTERING AT CLINIC LEVEL
+
+# Load packages and prepare the analysis
+```{r}
+
+# TWO-STEP LATENT CLASS REGRESSION WITH CLINIC-LEVEL BOOTSTRAP
+
+library(multilevLCA)
+library(dplyr)
+library(tidyr)
+
+set.seed(2026)
+
+# Analysis dataset
+dat <- df_clean2
+
+# Clinic identifier
+clinic_var <- "clinic_id"
+
+# Number of latent classes
+K <- 3L
+
+# Start with 100 pilot replications.
+# Change to 2000 after successful validation.
+B <- 100L
+
+# Class labels in the original fitted model
+class_names <- c("High", "Medium", "Low")
+
+# Stigma indicators
+print(Ys)
+
+# Covariates
+covariates <- c(
+  "community_satisfaction1",
+  "orphanhood_status1",
+  "gender1",
+  "age1",
+  "Total_assets1",
+  "Fam_cohesion",
+  "viral_loads",
+  "CDI1",
+  "HIV_status_length1"
+)
+
+# Check required variables
+required_vars <- unique(
+  c(Ys, covariates, clinic_var)
+)
+
+stopifnot(
+  all(required_vars %in% names(dat)),
+  !anyNA(dat[[clinic_var]]),
+  !anyNA(dat[, covariates, drop = FALSE])
+)
+
+# Preserve the original categorical variable levels
+dat <- droplevels(dat)
+
+# Number of participants and clinics
+cat("Number of participants:", nrow(dat), "\n")
+cat("Number of clinics:",
+    length(unique(dat[[clinic_var]])), "\n")
+
+```
+# Define the two-step latent class regression model
+```{r}
+
+fit_two_step <- function(data) {
+
+  fit <- multilevLCA::multiLCA(
+    data = data,
+    Y = Ys,
+    iT = K,
+    Z = covariates,
+    incomplete = TRUE,
+    kmea = TRUE,
+    extout = TRUE,
+    dataout = TRUE,
+    tol = 1e-08,
+    reord = FALSE,
+    fixedpars = 1,
+    verbose = FALSE
+  )
+
+  # Convert named character vectors to plain characters
+  estimator_name <- trimws(
+    as.character(fit$estimator)
+  )
+
+  spec_name <- trimws(
+    as.character(fit$spec)
+  )
+
+  # Validate estimation method
+  if (!isTRUE(estimator_name == "Two-step")) {
+    stop(
+      "Unexpected estimator: ",
+      paste(estimator_name, collapse = ", ")
+    )
+  }
+
+  # Validate model specification
+  if (!isTRUE(
+    spec_name == "Single-level LC model with covariates"
+  )) {
+    stop("Unexpected model specification.")
+  }
+
+  # Check structural coefficients
+  if (is.null(fit$mGamma) ||
+      !is.matrix(fit$mGamma) ||
+      ncol(fit$mGamma) != K - 1L ||
+      any(!is.finite(fit$mGamma))) {
+    stop("Invalid structural coefficients.")
+  }
+
+  # Check measurement coefficients
+  if (is.null(fit$mBeta) ||
+      !is.matrix(fit$mBeta) ||
+      ncol(fit$mBeta) != K ||
+      any(!is.finite(fit$mBeta))) {
+    stop("Invalid measurement coefficients.")
+  }
+
+  return(fit)
+}
+
+```
+
+# Step 3: Establish the original reference model
+```{r}
+original_model <- modfinal3
+
+# Confirm the estimation method
+stopifnot(
+  isTRUE(
+    trimws(as.character(original_model$estimator)) ==
+      "Two-step"
+  )
+)
+
+stopifnot(
+  isTRUE(
+    trimws(as.character(original_model$spec)) ==
+      "Single-level LC model with covariates"
+  )
+)
+
+# Inspect model
+cat("\nEstimator:\n")
+print(original_model$estimator)
+
+cat("\nModel specification:\n")
+print(original_model$spec)
+
+cat("\nStructural coefficients:\n")
+print(original_model$mGamma)
+
+cat("\nMeasurement coefficient dimensions:\n")
+print(dim(original_model$mBeta))
+
+cat("\nClass proportions:\n")
+print(original_model$vPi)
+
+# Original class order
+original_perm <- c(1L, 2L, 3L)
+
+# C1 = High
+# C2 = Medium
+# C3 = Low
+
+```
+# Extract the measurement model probabilities
+```{r}
+measurement_probabilities <- function(model) {
+
+  beta <- model$mBeta
+
+  n_items <- length(Ys)
+  n_categories <- 4L
+  n_logits <- n_categories - 1L
+
+  stopifnot(
+    is.matrix(beta),
+    ncol(beta) == K,
+    nrow(beta) == n_items * n_logits,
+    all(is.finite(beta))
+  )
+
+  probs <- matrix(
+    NA_real_,
+    nrow = n_items * n_categories,
+    ncol = K
+  )
+
+  for (k in seq_len(K)) {
+
+    for (j in seq_len(n_items)) {
+
+      beta_idx <- (
+        (j - 1L) * n_logits + 1L
+      ):(j * n_logits)
+
+      prob_idx <- (
+        (j - 1L) * n_categories + 1L
+      ):(j * n_categories)
+
+      # Include the reference-category logit
+      logits <- c(0, beta[beta_idx, k])
+
+      # Numerically stable softmax
+      z <- exp(logits - max(logits))
+
+      probs[prob_idx, k] <- z / sum(z)
+    }
+  }
+
+  colnames(probs) <- paste0("C", seq_len(K))
+
+  return(probs)
+}
+
+# Original measurement probabilities
+original_probs <- measurement_probabilities(
+  original_model
+)
+
+print(round(original_probs, 3))
+
+```
+
+# Correct latent class label switching
+```{r}
+align_classes <- function(model, reference_model) {
+
+  ref <- measurement_probabilities(
+    reference_model
+  )
+
+  boot <- measurement_probabilities(
+    model
+  )
+
+  # Check measurement parameter ordering
+  if (!identical(
+    rownames(model$mBeta),
+    rownames(reference_model$mBeta)
+  )) {
+    stop("Measurement parameter names differ.")
+  }
+
+  # All possible permutations of three classes
+  permutations <- rbind(
+    c(1L, 2L, 3L),
+    c(1L, 3L, 2L),
+    c(2L, 1L, 3L),
+    c(2L, 3L, 1L),
+    c(3L, 1L, 2L),
+    c(3L, 2L, 1L)
+  )
+
+  distances <- apply(
+    permutations,
+    1,
+    function(p) {
+      sum(
+        (ref - boot[, p, drop = FALSE])^2
+      )
+    }
+  )
+
+  best <- which.min(distances)
+
+  sorted_distances <- sort(distances)
+
+  list(
+    permutation = as.integer(
+      permutations[best, ]
+    ),
+    distance = distances[best],
+    distance_gap = sorted_distances[2] -
+      sorted_distances[1]
+  )
+}
+
+# Test alignment against the original model
+print(
+  align_classes(
+    original_model,
+    original_model
+  )
+)
+
+
+```
+# Extract structural regression coefficients
+```{r}
+
+get_gamma <- function(model) {
+
+  p <- model$parvec
+
+  if (is.null(p)) {
+    stop("Model parameter vector is missing.")
+  }
+
+  if (is.matrix(p) || is.data.frame(p)) {
+
+    if (ncol(p) != 1L) {
+      stop("Unexpected parameter vector dimensions.")
+    }
+
+    values <- as.numeric(p[, 1])
+    names(values) <- rownames(p)
+
+  } else {
+
+    values <- as.numeric(p)
+    names(values) <- names(p)
+  }
+
+  if (is.null(names(values)) ||
+      anyNA(names(values)) ||
+      anyDuplicated(names(values))) {
+    stop("Invalid parameter names.")
+  }
+
+  gamma <- values[
+    grepl("^gamma\\(", names(values))
+  ]
+
+  if (length(gamma) == 0L) {
+    stop("Structural coefficients not found.")
+  }
+
+  return(gamma)
+}
+
+# Inspect original structural coefficients
+print(get_gamma(original_model))
+
+```
+# Calculate all three pairwise class contrasts
+```{r}
+extract_contrasts <- function(
+    model,
+    perm = c(1L, 2L, 3L)) {
+
+  stopifnot(
+    length(perm) == K,
+    setequal(perm, seq_len(K))
+  )
+
+  gamma <- get_gamma(model)
+
+  # C1 is the internal reference class
+  g2 <- gamma[
+    grepl("\\|C2\\)$", names(gamma))
+  ]
+
+  g3 <- gamma[
+    grepl("\\|C3\\)$", names(gamma))
+  ]
+
+  # Extract predictor names
+  names(g2) <- sub(
+    "^gamma\\((.*)\\|C2\\)$",
+    "\\1",
+    names(g2)
+  )
+
+  names(g3) <- sub(
+    "^gamma\\((.*)\\|C3\\)$",
+    "\\1",
+    names(g3)
+  )
+
+  if (length(g2) == 0L ||
+      !setequal(names(g2), names(g3))) {
+    stop("Structural coefficient names differ.")
+  }
+
+  # Ensure matching predictor order
+  g3 <- g3[names(g2)]
+
+  # Reconstruct coefficients for all classes
+  class_coef <- cbind(
+    C1 = rep(0, length(g2)),
+    C2 = unname(g2),
+    C3 = unname(g3)
+  )
+
+  rownames(class_coef) <- names(g2)
+
+  # Align classes to High, Medium, Low
+  aligned <- class_coef[, perm, drop = FALSE]
+
+  colnames(aligned) <- c(
+    "High", "Medium", "Low"
+  )
+
+  # Pairwise log odds ratios
+  result <- cbind(
+    Medium_vs_Low =
+      aligned[, "Medium"] - aligned[, "Low"],
+
+    High_vs_Low =
+      aligned[, "High"] - aligned[, "Low"],
+
+    High_vs_Medium =
+      aligned[, "High"] - aligned[, "Medium"]
+  )
+
+  # Remove intercepts
+  result <- result[
+    !rownames(result) %in%
+      c("Intercept", "(Intercept)"),
+    ,
+    drop = FALSE
+  ]
+
+  if (any(!is.finite(result))) {
+    stop("Non-finite regression contrasts.")
+  }
+
+  return(result)
+}
+
+# Original model log odds ratios
+original_logOR <- extract_contrasts(
+  original_model,
+  perm = original_perm
+)
+
+# Original adjusted odds ratios
+original_OR <- exp(original_logOR)
+
+print(round(original_OR, 4))
+```
+# Ensure consistent continuous predictor scaling
+```{r}
+continuous_vars <- c(
+  "age1",
+  "Total_assets1",
+  "community_satisfaction1",
+  "Fam_cohesion",
+  "CDI1",
+  "HIV_status_length1"
+)
+
+# Covariates were standardized before model fitting
+internal_standardization <- FALSE
+
+original_sd <- sapply(
+  dat[, continuous_vars, drop = FALSE],
+  sd
+)
+
+# Preserve the original predictor scale
+rescale_contrasts <- function(contrasts, boot_data) {
+
+  return(contrasts)
+
+}
+```
+# Define the clinic-level bootstrap
+
+```{r}
+clinics <- unique(
+  as.character(dat[[clinic_var]])
+)
+
+G <- length(clinics)
+
+clinic_rows <- split(
+  seq_len(nrow(dat)),
+  as.character(dat[[clinic_var]])
+)
+
+bootstrap_once <- function() {
+
+  # Sample G clinics with replacement
+  sampled_clinics <- sample(
+    clinics,
+    size = G,
+    replace = TRUE
+  )
+
+  # Retain all adolescents within sampled clinics
+  sampled_rows <- unlist(
+    clinic_rows[sampled_clinics],
+    use.names = FALSE
+  )
+
+  boot_data <- dat[
+    sampled_rows,
+    ,
+    drop = FALSE
+  ]
+
+  rownames(boot_data) <- NULL
+
+  # Re-estimate both measurement and structural models
+  boot_model <- fit_two_step(boot_data)
+
+  # Align bootstrap classes with original classes
+  alignment <- align_classes(
+    boot_model,
+    original_model
+  )
+
+  # Extract all pairwise contrasts
+  contrasts <- extract_contrasts(
+    boot_model,
+    perm = alignment$permutation
+  )
+
+  # Ensure matching predictors
+  if (!setequal(
+    rownames(contrasts),
+    rownames(original_logOR)
+  )) {
+    stop("Bootstrap predictor names differ.")
+  }
+
+  # Ensure matching contrasts
+  if (!setequal(
+    colnames(contrasts),
+    colnames(original_logOR)
+  )) {
+    stop("Bootstrap contrast names differ.")
+  }
+
+  # Match original ordering
+  contrasts <- contrasts[
+    rownames(original_logOR),
+    colnames(original_logOR),
+    drop = FALSE
+  ]
+
+  # Use a consistent predictor scale
+  contrasts <- rescale_contrasts(
+    contrasts,
+    boot_data
+  )
+
+  if (any(!is.finite(contrasts))) {
+    stop("Non-finite bootstrap contrasts.")
+  }
+
+  list(
+    estimates = as.vector(contrasts),
+    permutation = alignment$permutation,
+    distance = alignment$distance,
+    distance_gap = alignment$distance_gap,
+    sample_size = nrow(boot_data)
+  )
+}
+
+```
+
+# Test a single bootstrap replication
+```{r}
+set.seed(2026)
+
+test_boot <- bootstrap_once()
+
+cat("\nClass permutation:\n")
+print(test_boot$permutation)
+
+cat("\nAlignment distance:\n")
+print(test_boot$distance)
+
+cat("\nAlignment distance gap:\n")
+print(test_boot$distance_gap)
+
+cat("\nBootstrap sample size:\n")
+print(test_boot$sample_size)
+
+test_OR <- matrix(
+  exp(test_boot$estimates),
+  nrow = nrow(original_logOR),
+  ncol = ncol(original_logOR),
+  dimnames = dimnames(original_logOR)
+)
+
+print(round(test_OR, 4))
+
+cat("\nSINGLE BOOTSTRAP TEST PASSED.\n")
+```
+# Run the clinic-level cluster bootstrap
+```{r}
+set.seed(2026)
+
+# Pilot analysis: B <- 100L
+# Final analysis: B <- 2000L
+
+coef_names <- as.vector(
+  outer(
+    rownames(original_logOR),
+    colnames(original_logOR),
+    paste,
+    sep = "__"
+  )
+)
+
+boot_results <- matrix(
+  NA_real_,
+  nrow = B,
+  ncol = length(coef_names),
+  dimnames = list(NULL, coef_names)
+)
+
+success <- rep(FALSE, B)
+
+failure_messages <- rep(
+  NA_character_,
+  B
+)
+
+alignment_distance <- rep(
+  NA_real_,
+  B
+)
+
+alignment_gap <- rep(
+  NA_real_,
+  B
+)
+
+bootstrap_sample_size <- rep(
+  NA_integer_,
+  B
+)
+
+class_permutations <- matrix(
+  NA_integer_,
+  nrow = B,
+  ncol = K,
+  dimnames = list(
+    NULL,
+    c("High", "Medium", "Low")
+  )
+)
+
+for (b in seq_len(B)) {
+
+  result <- tryCatch(
+
+    bootstrap_once(),
+
+    error = function(e) {
+
+      failure_messages[b] <<-
+        conditionMessage(e)
+
+      if (b <= 5L) {
+        cat(
+          "\nReplication", b,
+          "failed:",
+          conditionMessage(e),
+          "\n"
+        )
+      }
+
+      return(NULL)
+    }
+  )
+
+  if (!is.null(result)) {
+
+    boot_results[b, ] <-
+      result$estimates
+
+    class_permutations[b, ] <-
+      result$permutation
+
+    alignment_distance[b] <-
+      result$distance
+
+    alignment_gap[b] <-
+      result$distance_gap
+
+    bootstrap_sample_size[b] <-
+      result$sample_size
+
+    success[b] <- TRUE
+  }
+
+  # Early stopping safeguard
+  if (b == 10L && !any(success[1:10])) {
+
+    print(
+      table(failure_messages[1:10])
+    )
+
+    stop(
+      "All first 10 replications failed. ",
+      "Investigate before continuing."
+    )
+  }
+
+  # Progress reporting
+  if (b %% 100L == 0L || b == B) {
+
+    cat(
+      "Completed:", b, "/", B,
+      "| Successful:", sum(success),
+      "| Failed:", b - sum(success),
+      "\n"
+    )
+  }
+}
+
+```
+# Assess bootstrap diagnostics
+```{r}
+n_success <- sum(success)
+
+success_rate <- mean(success)
+
+cat("\nRequested replications:", B, "\n")
+cat("Successful replications:", n_success, "\n")
+cat("Failed replications:", sum(!success), "\n")
+cat(
+  "Success rate:",
+  round(100 * success_rate, 2),
+  "%\n"
+)
+
+# Failure reasons
+if (any(!success)) {
+
+  cat("\nFailure messages:\n")
+
+  print(
+    table(
+      failure_messages[!success],
+      useNA = "ifany"
+    )
+  )
+}
+
+if (n_success < 2L) {
+  stop("Insufficient successful replications.")
+}
+
+# Practical diagnostic threshold, not a formal rule
+if (success_rate < 0.95) {
+  warning(
+    "Bootstrap success rate below 95%. ",
+    "Investigate model stability."
+  )
+}
+
+# Keep successful replications
+boot_valid <- boot_results[
+  success,
+  ,
+  drop = FALSE
+]
+
+# Alignment distances
+cat("\nAlignment distance summary:\n")
+
+print(
+  summary(alignment_distance[success])
+)
+
+# Difference between best and second-best alignment
+cat("\nAlignment gap summary:\n")
+
+print(
+  summary(alignment_gap[success])
+)
+
+# Class permutations
+cat("\nClass permutations:\n")
+
+print(
+  table(
+    apply(
+      class_permutations[
+        success, , drop = FALSE
+      ],
+      1,
+      paste,
+      collapse = "-"
+    )
+  )
+)
+
+# Bootstrap sample sizes
+cat("\nBootstrap sample size summary:\n")
+
+print(
+  summary(
+    bootstrap_sample_size[success]
+  )
+)
+```
+```{r}
+# Visualize the alignment diagnostics
+hist(
+  alignment_distance[success],
+  breaks = 30,
+  main = "Bootstrap Class Alignment Distance",
+  xlab = "Squared distance"
+)
+
+hist(
+  alignment_gap[success],
+  breaks = 30,
+  main = "Bootstrap Class Alignment Gap",
+  xlab = "Second-best minus best distance"
+)
+
+```
+# Calculate adjusted odds ratios and confidence intervals
+```{r}
+# Original regression coefficients
+beta_hat <- as.vector(original_logOR)
+
+names(beta_hat) <- coef_names
+
+# Bootstrap standard errors
+boot_se <- apply(
+  boot_valid,
+  2,
+  sd
+)
+
+# Percentile confidence intervals
+boot_lower <- apply(
+  boot_valid,
+  2,
+  quantile,
+  probs = 0.025,
+  names = FALSE
+)
+
+boot_upper <- apply(
+  boot_valid,
+  2,
+  quantile,
+  probs = 0.975,
+  names = FALSE
+)
+
+# Approximate Wald inference
+wald_z <- beta_hat / boot_se
+
+wald_p <- 2 * pnorm(
+  -abs(wald_z)
+)
+
+# Create final results
+results <- data.frame(
+
+  Predictor = rep(
+    rownames(original_logOR),
+    times = ncol(original_logOR)
+  ),
+
+  Contrast = rep(
+    colnames(original_logOR),
+    each = nrow(original_logOR)
+  ),
+
+  Log_OR = unname(beta_hat),
+
+  OR = exp(unname(beta_hat)),
+
+  Bootstrap_SE = unname(boot_se),
+
+  CI_low = exp(unname(boot_lower)),
+
+  CI_high = exp(unname(boot_upper)),
+
+  Wald_z = unname(wald_z),
+
+  Approx_Wald_p = unname(wald_p),
+
+  stringsAsFactors = FALSE
+)
+
+# Statistical significance based on percentile CI
+results <- results %>%
+
+  mutate(
+
+    Significant = if_else(
+      CI_low > 1 | CI_high < 1,
+      "Yes",
+      "No"
+    ),
+
+    OR_95CI = sprintf(
+      "%.2f (%.2f–%.2f)",
+      OR,
+      CI_low,
+      CI_high
+    )
+  )
+
+print(results)
+```
+# Generate the manuscript-ready Table 3
+```{r}
+predictor_labels <- c(
+
+  "age1" =
+    "Age",
+
+  "gender1.Female" =
+    "Female",
+
+  "Total_assets1" =
+    "Household assets",
+
+  "orphanhood_status1.Single-orphan" =
+    "Single orphan",
+
+  "orphanhood_status1.Non-orphan" =
+    "Non-orphan",
+
+  "community_satisfaction1" =
+    "Community satisfaction",
+
+  "Fam_cohesion" =
+    "Family cohesion",
+
+  "CDI1" =
+    "Depressive symptoms",
+
+  "HIV_status_length1" =
+    "HIV-status duration",
+
+  "viral_loads.Undetectable" =
+    "Undetectable viral load"
+)
+
+table3_final <- results %>%
+
+  mutate(
+
+    Predictor = recode(
+      Predictor,
+      !!!predictor_labels
+    ),
+
+    Estimate = if_else(
+      Significant == "Yes",
+      paste0(OR_95CI, "*"),
+      OR_95CI
+    )
+  ) %>%
+
+  select(
+    Predictor,
+    Contrast,
+    Estimate
+  ) %>%
+
+  pivot_wider(
+    names_from = Contrast,
+    values_from = Estimate
+  ) %>%
+
+  select(
+    Predictor,
+    Medium_vs_Low,
+    High_vs_Low,
+    High_vs_Medium
+  )
+
+print(
+  table3_final,
+  n = Inf
+)
+```
+# Report class counts and proportions
+```{r}
+posterior <- as.matrix(
+  original_model$mU[
+    ,
+    c("C1", "C2", "C3")
+  ]
+)
+
+colnames(posterior) <- c(
+  "High",
+  "Medium",
+  "Low"
+)
+
+stopifnot(
+  nrow(posterior) == nrow(dat),
+  all(is.finite(posterior)),
+  all(posterior >= 0),
+  all(posterior <= 1),
+  all(abs(rowSums(posterior) - 1) < 1e-06)
+)
+
+# Modal assignment for descriptive reporting only
+modal_class <- factor(
+  colnames(posterior)[
+    max.col(
+      posterior,
+      ties.method = "first"
+    )
+  ],
+  levels = c("High", "Medium", "Low")
+)
+
+class_counts <- data.frame(
+
+  Class = levels(modal_class),
+
+  N = as.integer(
+    table(modal_class)
+  ),
+
+  Modal_Percentage = 100 *
+    as.numeric(
+      prop.table(table(modal_class))
+    ),
+
+  Posterior_Mean_Percentage = 100 *
+    colMeans(posterior)
+)
+
+print(class_counts)
+```
+
+
+# SAVE RESULTS
+```{r}
+write.csv(
+  results,
+  "two_step_cluster_bootstrap_full_results.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  table3_final,
+  "Table3_two_step_cluster_bootstrap.csv",
+  row.names = FALSE
+)
+
+write.csv(
+  class_counts,
+  "latent_class_counts.csv",
+  row.names = FALSE
+)
+
+saveRDS(
+
+  list(
+
+    original_model = original_model,
+
+    original_logOR = original_logOR,
+
+    original_OR = original_OR,
+
+    bootstrap_estimates = boot_results,
+
+    successful = success,
+
+    failure_messages = failure_messages,
+
+    alignment_distance = alignment_distance,
+
+    alignment_gap = alignment_gap,
+
+    class_permutations = class_permutations,
+
+    bootstrap_sample_size =
+      bootstrap_sample_size,
+
+    internal_standardization =
+      internal_standardization,
+
+    original_sd = original_sd,
+
+    results = results,
+
+    table3_final = table3_final,
+
+    class_counts = class_counts,
+
+    session_info = sessionInfo()
+  ),
+
+  file = "two_step_cluster_bootstrap_analysis.rds"
+)
+```
+
+
+# Assessing local independence using bivariate residuals
+```{r}
+library(dplyr)
+library(ggplot2)
+
+model <- models[[3]]
+dat <- df_clean2
+
+K <- 3L
+categories <- as.character(0:3)
+
+# Extract estimated class proportions directly
+class_probs <- as.numeric(model$vPi)
+
+stopifnot(
+  length(class_probs) == K,
+  all(class_probs >= 0),
+  abs(sum(class_probs) - 1) < 1e-06
+)
+
+print(class_probs)
+
+# Inspect the fitted response probability matrix
+dim(model$mPhi)
+print(model$mPhi)
+```
+# Extract class-specific item-response probabilities
+```{r}
+extract_item_probs <- function(model, Ys) {
+
+  beta <- as.matrix(model$mBeta)
+
+  K <- ncol(beta)
+
+  item_probs <- lapply(Ys, function(v) {
+
+    # Identify coefficients for categories 1, 2 and 3
+    coefficient_names <- paste0(
+      "beta(", v, ".", 1:3, "|C)"
+    )
+
+    stopifnot(
+      all(coefficient_names %in% rownames(beta))
+    )
+
+    # Extract item-specific coefficients
+    item_beta <- beta[
+      coefficient_names, ,
+      drop = FALSE
+    ]
+
+    # Add reference category 0
+    logits <- rbind(
+      rep(0, K),
+      item_beta
+    )
+
+    # Numerically stable softmax transformation
+    probs <- apply(logits, 2, function(x) {
+
+      ex <- exp(x - max(x))
+
+      ex / sum(ex)
+    })
+
+    rownames(probs) <- as.character(0:3)
+    colnames(probs) <- paste0("C", seq_len(K))
+
+    stopifnot(
+      all(is.finite(probs)),
+      all(probs >= 0),
+      all(abs(colSums(probs) - 1) < 1e-06)
+    )
+
+    probs
+  })
+
+  names(item_probs) <- Ys
+
+  item_probs
+}
+
+item_probs <- extract_item_probs(model, Ys)
+
+print(item_probs)
+```
+# Verify the fitted marginal probabilities
+```{r}
+marginal_check <- bind_rows(
+  lapply(Ys, function(v) {
+
+    observed <- prop.table(
+      table(
+        factor(dat[[v]], levels = categories)
+      )
+    )
+
+    expected <- as.vector(
+      item_probs[[v]] %*% class_probs
+    )
+
+    data.frame(
+      Indicator = v,
+      Category = categories,
+      Observed = as.numeric(observed),
+      Expected = expected,
+      Difference = as.numeric(observed) - expected
+    )
+  })
+)
+
+print(marginal_check, row.names = FALSE)
+
+summary(abs(marginal_check$Difference))
+
+cat(
+  "Maximum absolute marginal discrepancy:",
+  max(abs(marginal_check$Difference)),
+  "\n"
+)
+```
+
+
+
+# Calculate bivariate residuals for each indicator pair
+
+```{r}
+calculate_bvr <- function(item1, item2) {
+
+  y1 <- factor(
+    dat[[item1]],
+    levels = categories
+  )
+
+  y2 <- factor(
+    dat[[item2]],
+    levels = categories
+  )
+
+  complete <- complete.cases(y1, y2)
+
+  N_pair <- sum(complete)
+
+  stopifnot(N_pair > 0)
+
+  # Observed joint frequencies
+  O <- table(
+    y1[complete],
+    y2[complete]
+  )
+
+  # Fitted item-response probabilities
+  prob1 <- item_probs[[item1]]
+  prob2 <- item_probs[[item2]]
+
+  # Model-implied joint probabilities
+  expected_prob <- matrix(0, 4, 4)
+
+  for (k in seq_len(K)) {
+
+    expected_prob <- expected_prob +
+      class_probs[k] *
+      outer(prob1[, k], prob2[, k])
+  }
+
+  # Expected joint frequencies
+  E <- N_pair * expected_prob
+
+  stopifnot(
+    abs(sum(E) - N_pair) < 1e-05
+  )
+
+  if (any(E == 0 & O > 0)) {
+    stop("Positive observed count with zero expected count.")
+  }
+
+  valid <- E > 0
+
+  # Pearson-type bivariate residual
+  BVR <- sum(
+    (O[valid] - E[valid])^2 / E[valid]
+  )
+
+  data.frame(
+    Indicator_1 = item1,
+    Indicator_2 = item2,
+    N = N_pair,
+    BVR = BVR,
+    BVR_per_df = BVR / 9,
+    Expected_below_5 = sum(E < 5),
+    Min_expected = min(E)
+  )
+}
+```
+```{r}
+# Reference threshold for descriptive screening
+threshold <- qchisq(0.95, df = 9)
+
+print(threshold)
+
+bvr_results <- bvr_results %>%
+  mutate(
+    Flagged = BVR > threshold
+  )
+
+# Display flagged indicator pairs
+flagged_pairs <- bvr_results %>%
+  filter(Flagged)
+
+print(flagged_pairs)
+
+# Summary
+cat("Total indicator pairs:",
+    nrow(bvr_results), "\n")
+
+cat("Flagged indicator pairs:",
+    sum(bvr_results$Flagged), "\n")
+
+cat("Percentage flagged:",
+    100 * mean(bvr_results$Flagged), "%\n")
+
+```
+# Calculate residuals for all 36 indicator pairs
+```{r}
+indicator_pairs <- combn(
+  Ys,
+  2,
+  simplify = FALSE
+)
+
+bvr_results <- bind_rows(
+  lapply(indicator_pairs, function(pair) {
+
+    calculate_bvr(
+      pair[1],
+      pair[2]
+    )
+  })
+) %>%
+  mutate(
+    Flagged = BVR > qchisq(0.95, df = 9)
+  ) %>%
+  arrange(desc(BVR))
+
+print(bvr_results, row.names = FALSE)
+
+# Summary statistics
+summary(bvr_results$BVR)
+
+summary(bvr_results$Expected_below_5)
+
+summary(bvr_results$Min_expected)
+
+table(bvr_results$Flagged)
+
+cat(
+  "Flagged pairs:",
+  sum(bvr_results$Flagged),
+  "out of",
+  nrow(bvr_results),
+  "\n"
+)
+
+write.csv(
+  bvr_results,
+  "Corrected_bivariate_residuals.csv",
+  row.names = FALSE
+)
+```
+
+# Generate an improved heatmap
+```{r}
+short_labels <- c(
+  "Feel_uncomfortable" = "Discomfort",
+  "person_of_worth" = "Self-worth",
+  "Embarrassed_having_HIV" = "Embarrassment",
+  "Guilty_having_HIV" = "Guilt",
+  "People_reject_friendship" = "Rejection",
+  "Think_less_of_myself" = "Self-perception",
+  "HIV_affects_friendship" = "Friendship",
+  "Affects_if_people_like_u" = "Acceptance",
+  "Affects_outting" = "Outings"
+)
+
+heatmap_data <- bvr_results %>%
+  mutate(
+    Indicator_1 = factor(
+      Indicator_1,
+      levels = Ys
+    ),
+    Indicator_2 = factor(
+      Indicator_2,
+      levels = rev(Ys)
+    )
+  )
+
+p <- ggplot(
+  heatmap_data,
+  aes(
+    x = Indicator_1,
+    y = Indicator_2,
+    fill = BVR
+  )
+) +
+  geom_tile(color = "white") +
+  geom_text(
+    aes(label = sprintf("%.1f", BVR)),
+    size = 3
+  ) +
+  scale_x_discrete(labels = short_labels) +
+  scale_y_discrete(labels = short_labels) +
+  scale_fill_gradient(
+    low = "white",
+    high = "firebrick"
+  ) +
+  coord_equal() +
+  labs(
+    title = "Assessment of Local Independence",
+    subtitle = "Three-class latent class measurement model",
+    x = NULL,
+    y = NULL,
+    fill = "BVR"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    ),
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+print(p)
+
+ggsave(
+  "Corrected_local_independence_heatmap.png",
+  plot = p,
+  width = 10,
+  height = 8,
+  dpi = 300
+)
+
+```
+
+
